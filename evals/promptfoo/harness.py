@@ -32,7 +32,13 @@ from openai import OpenAI  # noqa: E402
 
 import app_inspect.services.violation_detector as vd  # noqa: E402
 
-MODELS = {"decisions": "gpt-6-luna", "luna": "gpt-6-luna", "llm_score": "gpt-4o-mini"}
+# [変更] PJT04 Phase 1: bedrock モードの既定モデルを追加
+MODELS = {
+    "decisions": "gpt-6-luna", 
+    "luna": "gpt-6-luna", 
+    "llm_score": "gpt-4o-mini",
+    "bedrock": "apac.amazon.nova-micro-v1:0",
+}
 ERROR_PREFIX = "LLM判定エラー"
 TRANSIENT_STATUS = {429, 500, 502, 503, 504}
 RETRY_WAIT_SEC = 3.0
@@ -43,7 +49,9 @@ PRICES = {
     ("decisions", "gpt-6-luna"): {"in": 0.10, "cached": 0.10, "out": 0.0},
     ("chat", "gpt-6-luna"): {"in": 0.10, "cached": 0.01, "out": 0.50},
     ("chat", "gpt-4o-mini"): {"in": 0.15, "cached": 0.075, "out": 0.60},
-}
+    # [追加] PJT04 Phase 1: Amazon Bedrock Nova 系単価 (USD / 1M tokens)
+    ("bedrock", "apac.amazon.nova-micro-v1:0"): {"in": 0.046, "cached": 0.0115, "out": 0.184},
+    ("bedrock", "apac.amazon.nova-lite-v1:0"): {"in": 0.078, "cached": 0.0195, "out": 0.312},}
 
 _tl = threading.local()
 
@@ -172,6 +180,39 @@ def get_client(prompts_from_head: bool = False) -> RecordingClient:
             _client = RecordingClient(OpenAI(api_key=load_api_key(), max_retries=2, timeout=60))
     return _client
 
+# [追加] PJT04 Phase 1: Bedrock converse 呼び出しのトークン数・処理時間を記録するラッパー
+class RecordingBedrockClient:
+    def __init__(self, real):
+        self._real = real
+
+    def converse(self, **kw):
+        t0 = time.time()
+        resp = self._real.converse(**kw)
+        u = resp.get("usage", {}) or {}
+        _calls().append({
+            "api": "bedrock",
+            "model": kw.get("modelId"),
+            "in": u.get("inputTokens", 0) or 0,
+            "cached": u.get("cacheReadInputTokens", 0) or 0,
+            "out": u.get("outputTokens", 0) or 0,
+            "sec": round(time.time() - t0, 3),
+        })
+        return resp
+
+
+_bedrock_client = None
+_bedrock_lock = threading.Lock()
+
+
+def get_bedrock_client(prompts_from_head: bool = False) -> RecordingBedrockClient:
+    global _bedrock_client
+    with _bedrock_lock:
+        if _bedrock_client is None:
+            import boto3
+            install_patches(prompts_from_head)
+            region = os.environ.get("AWS_REGION") or os.environ.get("AWS_DEFAULT_REGION") or "ap-northeast-1"
+            _bedrock_client = RecordingBedrockClient(boto3.client("bedrock-runtime", region_name=region))
+    return _bedrock_client
 
 def cost_of(calls: list[dict]) -> float:
     total = 0.0
@@ -188,12 +229,25 @@ def detect(text: str, mode: str = "decisions", model: str | None = None, retries
            prompts_from_head: bool = False) -> dict:
     """本番の ViolationDetector で 1 投稿を判定し、評価用の結果を返す（判定の失敗は error に入る）"""
     model = model or MODELS[mode]
-    client = get_client(prompts_from_head)
+    # [変更] PJT04 Phase 1: bedrock モード時は OpenAI API キーを要求せず Bedrock クライアントを使用
+    # client = get_client(prompts_from_head)
+    if mode == "bedrock":
+        client = None
+        bedrock_client = get_bedrock_client(prompts_from_head)
+    else:
+        client = get_client(prompts_from_head)
+        bedrock_client = None
+
     last_err = ""
     calls: list = []
     for attempt in range(retries + 1):
         _tl.calls = []
-        det = vd.ViolationDetector(openai_client=client, judge_model=model, detection_mode=mode)
+        det = vd.ViolationDetector(
+            openai_client=client, 
+            judge_model=model, 
+            detection_mode=mode,
+            bedrock_client=bedrock_client,
+        )
         t0 = time.time()
         try:
             res = det.detect(text)

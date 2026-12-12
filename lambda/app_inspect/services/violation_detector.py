@@ -116,15 +116,21 @@ class ViolationDetector:
         judge_model: str,
         articles_path: Optional[str] = None,
         detection_mode: Optional[str] = None,
+        bedrock_client=None,  # [追加] PJT04 Phase 1: Bedrock クライアント注入用
     ):
         self.client = openai_client
+        self.bedrock_client = bedrock_client  # [追加] PJT04 Phase 1
         self.judge_model = judge_model
 
         mode_raw = detection_mode if detection_mode is not None else os.environ.get("DETECTION_MODE")
         mode = mode_raw.strip().lower() if mode_raw else ""
         if not mode:
             mode = "auto"
-        elif mode not in ("auto", "llm_score", "decisions", "luna"):
+        # [変更] PJT04 Phase 1: "bedrock" モードを許可リストに追加
+        # elif mode not in ("auto", "llm_score", "decisions", "luna"):
+        #     logger.warning("Unknown detection mode '%s', falling back to 'auto'", mode_raw)
+        #     mode = "auto"
+        elif mode not in ("auto", "llm_score", "decisions", "luna", "bedrock"):
             logger.warning("Unknown detection mode '%s', falling back to 'auto'", mode_raw)
             mode = "auto"
 
@@ -181,6 +187,10 @@ class ViolationDetector:
         elif self.detection_mode == "luna":
             result = self._judge_by_chat_pipeline(text, articles)
             method = "Luna"
+        # [追加] PJT04 Phase 1: Amazon Bedrock (Converse API) による違反判定経路
+        elif self.detection_mode == "bedrock":
+            result = self._judge_by_bedrock(text, articles)
+            method = "Bedrock"       
         else:
             result = self._judge_by_llm(text, articles)
             method = "LLM"
@@ -512,6 +522,66 @@ class ViolationDetector:
                 "article_id": article_id,
                 "reason": final_reason,
                 "candidates": candidate_ids,
+            }
+        except Exception as e:
+            return {
+                "is_violation": False,
+                "confidence": 0.0,
+                "article_id": None,
+                "category": None,
+                "reason": f"LLM判定エラー: {e}",
+            }
+# [追加] PJT04 Phase 1: Amazon Bedrock (Converse API) による最小差し替え判定実装
+    def _judge_by_bedrock(self, text: str, articles: list) -> dict:
+        if self.bedrock_client is None:
+            import boto3
+            region = os.environ.get("AWS_REGION") or os.environ.get("AWS_DEFAULT_REGION") or "ap-northeast-1"
+            self.bedrock_client = boto3.client("bedrock-runtime", region_name=region)
+
+        articles_text = _articles_text(articles)
+        template = _load_prompt("judge_decision.txt")
+        if template:
+            part1 = _render_template(template, articles_text=articles_text).replace(
+                _DECISION_TEXT_PLACEHOLDER, text
+            )
+            part2 = _load_prompt("article_guide.txt")
+            part3 = _load_prompt("judge_decision_chat_output.txt")
+            prompt = (
+                part1
+                + part2
+                + part3
+                + '\n\n必ず次のJSON形式のみを出力してください（マークダウン不要）:\n'
+                  '{"decision": "warn" または "safe", "article_id": "該当条文IDまたはnull", "reason": "判定理由"}'
+            )
+        else:
+            prompt = _render_template(_DEFAULT_JUDGE_PROMPT, text=text, articles_text=articles_text)
+
+        try:
+            resp = self.bedrock_client.converse(
+                modelId=self.judge_model,
+                messages=[{"role": "user", "content": [{"text": prompt}]}],
+                inferenceConfig={"temperature": 0.0, "maxTokens": 1024},
+            )
+            raw_text = (resp["output"]["message"]["content"][0].get("text") or "").strip()
+            # コードブロック ```json ... ``` が含まれていても抽出できるようパース
+            m = re.search(r"\{.*\}", raw_text, re.DOTALL)
+            r = json.loads(m.group(0)) if m else json.loads(raw_text)
+
+            if "decision" in r:
+                is_warn = (str(r.get("decision")).lower() == "warn")
+            else:
+                is_warn = bool(r.get("is_violation", False)) or (r.get("violation_score", 0) >= 51)
+
+            article_id = r.get("article_id") if is_warn else None
+            if is_warn and not article_id and isinstance(r.get("candidates"), list) and r["candidates"]:
+                article_id = r["candidates"][0]
+
+            return {
+                "is_violation": is_warn,
+                "confidence": float(r.get("confidence", 0.8 if is_warn else 0.2)),
+                "article_id": article_id,
+                "category": r.get("category"),
+                "reason": r.get("reason", ""),
             }
         except Exception as e:
             return {
